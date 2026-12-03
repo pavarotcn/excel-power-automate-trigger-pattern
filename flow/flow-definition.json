@@ -1,0 +1,510 @@
+{
+  "$comment": "Illustrative skeleton in Logic Apps / Power Automate definition style. Placeholders only: replace <sharepoint-site-url>, <connection-ref>, <library>, <drive-id>, <workbook-file-id>, <table-id>. Connector operation paths can differ by connector version - treat the designer as the source of truth (see flow-steps.md).",
+  "properties": {
+    "displayName": "Open claims follow-up - process trigger file",
+    "connectionReferences": {
+      "shared_sharepointonline": {
+        "connectionName": "<connection-ref>",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline"
+      },
+      "shared_excelonlinebusiness": {
+        "connectionName": "<connection-ref>",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_excelonlinebusiness"
+      },
+      "shared_office365": {
+        "connectionName": "<connection-ref>",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "SiteUrl": {
+          "type": "String",
+          "defaultValue": "<sharepoint-site-url>"
+        },
+        "LibraryName": {
+          "type": "String",
+          "defaultValue": "<library>"
+        },
+        "RootFolder": {
+          "type": "String",
+          "defaultValue": "/Shared Documents/FollowUp"
+        },
+        "RecipientsFileId": {
+          "type": "String",
+          "defaultValue": "<workbook-file-id>"
+        },
+        "RecipientsTable": {
+          "type": "String",
+          "defaultValue": "tblRecipients"
+        }
+      },
+      "triggers": {
+        "When_a_trigger_file_is_created": {
+          "type": "OpenApiConnection",
+          "description": "Fires for each new file in <RootFolder>/trigger. Subfolders (finished, retry, failed) are NOT included, so moving a file there cannot re-fire the flow.",
+          "recurrence": {
+            "frequency": "Minute",
+            "interval": 1
+          },
+          "inputs": {
+            "host": {
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetOnNewFileItems",
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline"
+            },
+            "parameters": {
+              "dataset": "@parameters('SiteUrl')",
+              "table": "@parameters('LibraryName')",
+              "folderPath": "@{parameters('RootFolder')}/trigger",
+              "includeSubfolders": false
+            },
+            "authentication": "@parameters('$authentication')"
+          },
+          "conditions": [
+            {
+              "expression": "@endsWith(toLower(triggerOutputs()?['body/{FilenameWithExtension}']), '.json')"
+            }
+          ]
+        }
+      },
+      "actions": {
+        "Get_trigger_content": {
+          "type": "OpenApiConnection",
+          "runAfter": {},
+          "inputs": {
+            "host": {
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetFileContent"
+            },
+            "parameters": {
+              "dataset": "@parameters('SiteUrl')",
+              "id": "@triggerOutputs()?['body/{Identifier}']",
+              "inferContentType": true
+            }
+          }
+        },
+        "Parse_trigger_JSON": {
+          "type": "ParseJson",
+          "runAfter": {
+            "Get_trigger_content": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "content": "@json(base64ToString(body('Get_trigger_content')?['$content']))",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "schema_version": {
+                  "type": "integer"
+                },
+                "batch_id": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "total_rows": {
+                  "type": "integer"
+                },
+                "vendors": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "vendor_id": {
+                        "type": "string"
+                      },
+                      "vendor_name": {
+                        "type": "string"
+                      },
+                      "file": {
+                        "type": "string"
+                      },
+                      "row_count": {
+                        "type": "integer"
+                      },
+                      "total_amount_thb": {
+                        "type": "number"
+                      },
+                      "vendor_slug": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "vendor_id",
+                      "vendor_name",
+                      "vendor_slug",
+                      "file",
+                      "row_count"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "batch_id",
+                "created_at",
+                "vendors"
+              ]
+            }
+          }
+        },
+        "Move_bad_trigger_to_failed": {
+          "type": "OpenApiConnection",
+          "description": "Parse JSON failed (not valid JSON / schema mismatch): park the file in trigger/failed/ so it is not left looking unprocessed. Fix the file or the macro, then move it back to re-fire.",
+          "runAfter": {
+            "Parse_trigger_JSON": [
+              "Failed"
+            ]
+          },
+          "inputs": {
+            "host": {
+              "connectionName": "shared_sharepointonline",
+              "operationId": "MoveFile"
+            },
+            "parameters": {
+              "dataset": "@parameters('SiteUrl')",
+              "id": "@triggerOutputs()?['body/{Identifier}']",
+              "destinationDataset": "@parameters('SiteUrl')",
+              "destination": "@{parameters('RootFolder')}/trigger/failed",
+              "overwrite": true
+            }
+          }
+        },
+        "Delay_for_sync": {
+          "type": "Wait",
+          "description": "SharePoint sync can deliver the trigger before the vendor files. Short grace period; the real protection is the file check below.",
+          "runAfter": {
+            "Parse_trigger_JSON": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "interval": {
+              "count": 2,
+              "unit": "Minute"
+            }
+          }
+        },
+        "Initialize_missing_count": {
+          "type": "InitializeVariable",
+          "runAfter": {
+            "Delay_for_sync": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "variables": [
+              {
+                "name": "MissingCount",
+                "type": "integer",
+                "value": 0
+              }
+            ]
+          }
+        },
+        "Check_all_files_exist": {
+          "type": "Foreach",
+          "description": "Every vendor with row_count > 0 must have its file in place before ANYTHING is sent.",
+          "runAfter": {
+            "Initialize_missing_count": [
+              "Succeeded"
+            ]
+          },
+          "foreach": "@body('Parse_trigger_JSON')?['vendors']",
+          "runtimeConfiguration": {
+            "concurrency": {
+              "repetitions": 1
+            }
+          },
+          "actions": {
+            "Get_file_metadata": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "GetFileMetadataByPath"
+                },
+                "parameters": {
+                  "dataset": "@parameters('SiteUrl')",
+                  "path": "@{parameters('RootFolder')}/@{items('Check_all_files_exist')?['file']}"
+                }
+              }
+            },
+            "Count_missing_file": {
+              "type": "IncrementVariable",
+              "description": "Runs only when the metadata lookup failed (file not there yet).",
+              "runAfter": {
+                "Get_file_metadata": [
+                  "Failed"
+                ]
+              },
+              "inputs": {
+                "name": "MissingCount",
+                "value": "@if(greater(items('Check_all_files_exist')?['row_count'], 0), 1, 0)"
+              }
+            }
+          }
+        },
+        "Condition_all_files_present": {
+          "type": "If",
+          "description": "All files present -> process. Otherwise park the trigger in trigger/retry/ (NOT finished/) and stop.",
+          "runAfter": {
+            "Check_all_files_exist": [
+              "Succeeded",
+              "Failed"
+            ]
+          },
+          "expression": {
+            "equals": [
+              "@variables('MissingCount')",
+              0
+            ]
+          },
+          "actions": {
+            "Apply_to_each_vendor": {
+              "type": "Foreach",
+              "runAfter": {},
+              "foreach": "@body('Parse_trigger_JSON')?['vendors']",
+              "runtimeConfiguration": {
+                "concurrency": {
+                  "repetitions": 1
+                }
+              },
+              "actions": {
+                "List_recipient_rows": {
+                  "type": "OpenApiConnection",
+                  "runAfter": {},
+                  "inputs": {
+                    "host": {
+                      "connectionName": "shared_excelonlinebusiness",
+                      "operationId": "GetItems"
+                    },
+                    "parameters": {
+                      "source": "groups/<site-group>",
+                      "drive": "<drive-id>",
+                      "file": "@parameters('RecipientsFileId')",
+                      "table": "@parameters('RecipientsTable')",
+                      "$filter": "VendorID eq '@{items('Apply_to_each_vendor')?['vendor_id']}'"
+                    }
+                  }
+                },
+                "Condition_has_recipients_and_rows": {
+                  "type": "If",
+                  "runAfter": {
+                    "List_recipient_rows": [
+                      "Succeeded"
+                    ]
+                  },
+                  "expression": {
+                    "and": [
+                      {
+                        "greater": [
+                          "@length(body('List_recipient_rows')?['value'])",
+                          0
+                        ]
+                      },
+                      {
+                        "greater": [
+                          "@items('Apply_to_each_vendor')?['row_count']",
+                          0
+                        ]
+                      }
+                    ]
+                  },
+                  "actions": {
+                    "Get_vendor_file": {
+                      "type": "OpenApiConnection",
+                      "runAfter": {},
+                      "inputs": {
+                        "host": {
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "GetFileContentByPath"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('SiteUrl')",
+                          "path": "@{parameters('RootFolder')}/@{items('Apply_to_each_vendor')?['file']}",
+                          "inferContentType": true
+                        }
+                      }
+                    },
+                    "Send_follow_up_email": {
+                      "type": "OpenApiConnection",
+                      "runAfter": {
+                        "Get_vendor_file": [
+                          "Succeeded"
+                        ]
+                      },
+                      "inputs": {
+                        "host": {
+                          "connectionName": "shared_office365",
+                          "operationId": "SendEmailV2"
+                        },
+                        "parameters": {
+                          "emailMessage/To": "@first(body('List_recipient_rows')?['value'])?['To']",
+                          "emailMessage/Cc": "@first(body('List_recipient_rows')?['value'])?['CC']",
+                          "emailMessage/Subject": "Open claims follow-up - @{items('Apply_to_each_vendor')?['vendor_name']} - @{body('Parse_trigger_JSON')?['batch_id']}",
+                          "emailMessage/Body": "<p>Dear @{items('Apply_to_each_vendor')?['vendor_name']},</p><p>Please find attached @{items('Apply_to_each_vendor')?['row_count']} open claim(s) that need your follow-up.</p>",
+                          "emailMessage/Attachments": [
+                            {
+                              "Name": "@{last(split(items('Apply_to_each_vendor')?['file'], '/'))}",
+                              "ContentBytes": "@body('Get_vendor_file')"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "Create_archive_vendor_folder": {
+                      "type": "OpenApiConnection",
+                      "description": "Create archive/{Vendor}, then /{YYYY}, then /{MM}. Each step is set to run after Succeeded OR Failed because 'folder already exists' is not an error for us.",
+                      "runAfter": {
+                        "Send_follow_up_email": [
+                          "Succeeded"
+                        ]
+                      },
+                      "inputs": {
+                        "host": {
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "CreateNewFolder"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('SiteUrl')",
+                          "table": "@parameters('LibraryName')",
+                          "parameters/path": "@{parameters('RootFolder')}/archive/@{items('Apply_to_each_vendor')?['vendor_slug']}"
+                        }
+                      }
+                    },
+                    "Create_archive_year_folder": {
+                      "type": "OpenApiConnection",
+                      "runAfter": {
+                        "Create_archive_vendor_folder": [
+                          "Succeeded",
+                          "Failed"
+                        ]
+                      },
+                      "inputs": {
+                        "host": {
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "CreateNewFolder"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('SiteUrl')",
+                          "table": "@parameters('LibraryName')",
+                          "parameters/path": "@{parameters('RootFolder')}/archive/@{items('Apply_to_each_vendor')?['vendor_slug']}/@{substring(body('Parse_trigger_JSON')?['created_at'], 0, 4)}"
+                        }
+                      }
+                    },
+                    "Create_archive_month_folder": {
+                      "type": "OpenApiConnection",
+                      "runAfter": {
+                        "Create_archive_year_folder": [
+                          "Succeeded",
+                          "Failed"
+                        ]
+                      },
+                      "inputs": {
+                        "host": {
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "CreateNewFolder"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('SiteUrl')",
+                          "table": "@parameters('LibraryName')",
+                          "parameters/path": "@{parameters('RootFolder')}/archive/@{items('Apply_to_each_vendor')?['vendor_slug']}/@{substring(body('Parse_trigger_JSON')?['created_at'], 0, 4)}/@{substring(body('Parse_trigger_JSON')?['created_at'], 5, 2)}"
+                        }
+                      }
+                    },
+                    "Move_vendor_file_to_archive": {
+                      "type": "OpenApiConnection",
+                      "runAfter": {
+                        "Create_archive_month_folder": [
+                          "Succeeded",
+                          "Failed"
+                        ]
+                      },
+                      "inputs": {
+                        "host": {
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "MoveFile"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('SiteUrl')",
+                          "id": "@{parameters('RootFolder')}/@{items('Apply_to_each_vendor')?['file']}",
+                          "destinationDataset": "@parameters('SiteUrl')",
+                          "destination": "@{parameters('RootFolder')}/archive/@{items('Apply_to_each_vendor')?['vendor_slug']}/@{substring(body('Parse_trigger_JSON')?['created_at'], 0, 4)}/@{substring(body('Parse_trigger_JSON')?['created_at'], 5, 2)}",
+                          "overwrite": false
+                        }
+                      }
+                    }
+                  },
+                  "else": {
+                    "actions": {
+                      "Log_skipped_vendor": {
+                        "type": "Compose",
+                        "description": "No recipients or zero rows: log it (visible in run history) and carry on with the next vendor. Optionally replace with a 'notify ops' email.",
+                        "runAfter": {},
+                        "inputs": "Skipped @{items('Apply_to_each_vendor')?['vendor_id']} in @{body('Parse_trigger_JSON')?['batch_id']}: no recipients row or row_count = 0"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "Move_trigger_to_finished": {
+              "type": "OpenApiConnection",
+              "description": "Processed marker. Runs after the loop whether vendors succeeded or not, so a poison trigger is never retried forever. Failed vendors stay visible in the run history.",
+              "runAfter": {
+                "Apply_to_each_vendor": [
+                  "Succeeded",
+                  "Failed"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "MoveFile"
+                },
+                "parameters": {
+                  "dataset": "@parameters('SiteUrl')",
+                  "id": "@triggerOutputs()?['body/{Identifier}']",
+                  "destinationDataset": "@parameters('SiteUrl')",
+                  "destination": "@{parameters('RootFolder')}/trigger/finished",
+                  "overwrite": true
+                }
+              }
+            }
+          },
+          "else": {
+            "actions": {
+              "Move_trigger_to_retry": {
+                "type": "OpenApiConnection",
+                "runAfter": {},
+                "description": "Parked, not processed. Cloud 'file created' triggers fire once per file, so retry/ is picked up again only when someone moves the file back to trigger/ (or a scheduled sweep does).",
+                "inputs": {
+                  "host": {
+                    "connectionName": "shared_sharepointonline",
+                    "operationId": "MoveFile"
+                  },
+                  "parameters": {
+                    "dataset": "@parameters('SiteUrl')",
+                    "id": "@triggerOutputs()?['body/{Identifier}']",
+                    "destinationDataset": "@parameters('SiteUrl')",
+                    "destination": "@{parameters('RootFolder')}/trigger/retry",
+                    "overwrite": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

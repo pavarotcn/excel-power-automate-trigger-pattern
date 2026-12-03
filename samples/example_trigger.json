@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "batch_id": "BATCH-20261120-093000",
+  "created_at": "2026-11-20 09:30:00",
+  "vendors": [
+    {"vendor_id": "V001", "vendor_name": "Northwind Supplies", "vendor_slug": "Northwind_Supplies", "file": "out/BATCH-20261120-093000/V001_Northwind_Supplies_BATCH-20261120-093000.xlsx", "row_count": 7, "total_amount_thb": 151234.5},
+    {"vendor_id": "V002", "vendor_name": "Blue Harbor Trading", "vendor_slug": "Blue_Harbor_Trading", "file": "out/BATCH-20261120-093000/V002_Blue_Harbor_Trading_BATCH-20261120-093000.xlsx", "row_count": 6, "total_amount_thb": 98765.25}
+  ],
+  "total_rows": 13
+}
